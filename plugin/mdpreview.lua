@@ -27,6 +27,10 @@ vim.api.nvim_create_user_command('MdPreviewRefresh', function()
   require('mdpreview').refresh()
 end, { desc = 'Force refresh Markdown preview' })
 
+vim.api.nvim_create_user_command('MdPreviewImages', function()
+  require('mdpreview').toggle_images()
+end, { desc = 'Toggle inline local image rendering in Markdown preview' })
+
 vim.api.nvim_create_user_command('MdPreviewMathMode', function()
   require('mdpreview').toggle_math_images()
 end, { desc = 'Toggle graphical LaTeX math images vs 2D Unicode text' })

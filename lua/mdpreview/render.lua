@@ -292,8 +292,8 @@ local ALERTS = {
 --- Render raw Markdown lines into preview lines, highlights, source_map, headings, and code_blocks.
 ---@param raw_lines string[]
 ---@param width integer
----@param opts? { page_width?: integer|nil, hl_prefix?: string, math_style?: 'compact'|'stacked', table_row_separator?: boolean|'auto', ext_render?: fun(lang:string, code:string, avail_w:integer):string[]|nil, math_image?: fun(expr:string, max_cols:integer):table|nil }
----@return { lines:string[], hls:table[], source_map:integer[], headings:table[], code_blocks:table[], math_blocks:table[] }
+---@param opts? { page_width?: integer|nil, hl_prefix?: string, base_dir?: string, math_style?: 'compact'|'stacked', table_row_separator?: boolean|'auto', ext_render?: fun(lang:string, code:string, avail_w:integer):string[]|nil, math_image?: fun(expr:string, max_cols:integer):table|nil, local_image?: fun(src:string, max_cols:integer):table|nil }
+---@return { lines:string[], hls:table[], source_map:integer[], headings:table[], code_blocks:table[], math_blocks:table[], media_blocks:table[] }
 function M.render_lines(raw_lines, width, opts)
   opts = opts or {}
   local pfx = opts.hl_prefix or 'MdPreview'
@@ -511,11 +511,25 @@ function M.render_lines(raw_lines, width, opts)
 
     if block_opts.raw_math and block_opts.raw_math ~= '' then
       table.insert(math_blocks, {
+        kind = 'math',
         expr = block_opts.raw_math,
         start_row = first_body_row, -- 0-based buffer row
         end_row = last_body_row,
         col_byte = #pad + #body_prefix + 2, -- 1-based byte offset inside `│  ` for screenpos()
         max_cols = math.max(12, inner_w - 2),
+        rows = math.max(1, last_body_row - first_body_row + 1),
+      })
+    elseif block_opts.image_src and block_opts.image_src ~= '' then
+      table.insert(math_blocks, {
+        kind = 'file',
+        src = block_opts.image_src,
+        base_dir = opts.base_dir,
+        size_spec = block_opts.size_spec,
+        start_row = first_body_row,
+        end_row = last_body_row,
+        col_byte = #pad + #body_prefix + 2,
+        max_cols = math.max(12, avail_w - 6),
+        max_rows = opts.max_image_rows,
         rows = math.max(1, last_body_row - first_body_row + 1),
       })
     end
@@ -706,6 +720,125 @@ function M.render_lines(raw_lines, width, opts)
       local sp, num, body = line:match('^(%s*)(%d+[%.%)])%s+(.*)$')
       emit_inline(sp .. num .. ' ', body, i, pfx .. 'Bullet')
       i = i + 1
+    elseif line:match('^%s*!%[([^%]]*)%]%(([^%)]+)%)%s*$')
+      or line:match('^%s*!%[([^%]]*)%]%(([^%)]+)%)%s*(%b{})%s*$') then
+      local alt_raw, src_raw, attr_raw = line:match('^%s*!%[([^%]]*)%]%(([^%)]+)%)%s*(%b{})%s*$')
+      if not src_raw then
+        alt_raw, src_raw = line:match('^%s*!%[([^%]]*)%]%(([^%)]+)%)%s*$')
+      end
+      local size_spec = {}
+      local alt = alt_raw or ''
+      local img_src = src_raw or ''
+
+      local function apply_dim(key, val)
+        if not val or val == '' then
+          return
+        end
+        local pct = val:match('^(%d+%.?%d*)%%$')
+        if pct then
+          size_spec[key .. '_pct'] = tonumber(pct)
+          return
+        end
+        local px = val:match('^(%d+%.?%d*)p?x?$')
+        if px then
+          size_spec[key] = tonumber(px)
+        end
+      end
+
+      -- 1) Obsidian style: ![caption|300](img.png), ![caption|300x200](img.png), ![caption|50%](img.png)
+      local cap_part, pipe_sz = alt:match('^(.-)%s*|%s*([%d%.%%xX]+)%s*$')
+      if pipe_sz then
+        alt = cap_part
+        local pw, ph = pipe_sz:match('^(%d+%.?%d*)[xX](%d+%.?%d*)$')
+        if pw and ph then
+          apply_dim('width', pw)
+          apply_dim('height', ph)
+        else
+          apply_dim('width', pipe_sz)
+        end
+      end
+
+      -- 2) GFM / VS Code style: ![cap](img.png =300x200), =300x, =x200, =50%
+      local url_part, eq_sz = img_src:match('^(.-)%s+=([%d%.%%xX]+)%s*$')
+      if eq_sz then
+        img_src = vim.trim(url_part)
+        local ew, eh = eq_sz:match('^(%d*%.?%d*)[xX](%d*%.?%d*)$')
+        if ew ~= nil then
+          if ew ~= '' then apply_dim('width', ew) end
+          if eh ~= '' then apply_dim('height', eh) end
+        else
+          apply_dim('width', eq_sz)
+        end
+      end
+
+      -- 3) Pandoc / Marp attribute style: ![cap](img.png){width=50% height=200px}
+      if attr_raw then
+        local aw = attr_raw:match('width%s*=%s*["\']?([%d%.%%pPxX]+)["\']?')
+        local ah = attr_raw:match('height%s*=%s*["\']?([%d%.%%pPxX]+)["\']?')
+        if aw then apply_dim('width', aw:lower()) end
+        if ah then apply_dim('height', ah:lower()) end
+      end
+
+      local has_size = next(size_spec) ~= nil
+      local img_info = opts.local_image and opts.local_image(img_src, avail_w - 6, has_size and size_spec or nil) or nil
+      if img_info then
+        local blanks = {}
+        for _ = 1, img_info.rows do table.insert(blanks, '') end
+        local caption = vim.trim(alt)
+        if caption == '' then
+          caption = img_info.name or 'image'
+        end
+        emit_framed_block('🖼 ' .. caption, blanks, i, i, nil, nil, {
+          image_src = img_src,
+          size_spec = has_size and size_spec or nil,
+          min_inner_w = img_info.cols + 2,
+        })
+      else
+        emit_inline('', string.format('![%s](%s)', vim.trim(alt), img_src), i)
+      end
+      i = i + 1
+    elseif trimmed:match('^<img%s+.-/?>%s*$') then
+      local img_src = trimmed:match('src%s*=%s*"([^"]+)"') or trimmed:match("src%s*=%s*'([^']+)'")
+      local alt = trimmed:match('alt%s*=%s*"([^"]*)"') or trimmed:match("alt%s*=%s*'([^']*)'") or ''
+      local size_spec = {}
+      local function parse_html_dim(key, raw_v)
+        if not raw_v then return end
+        raw_v = vim.trim(raw_v):lower()
+        local pct = raw_v:match('^(%d+%.?%d*)%%$')
+        if pct then
+          size_spec[key .. '_pct'] = tonumber(pct)
+        else
+          local px = raw_v:match('^(%d+%.?%d*)p?x?$')
+          if px then size_spec[key] = tonumber(px) end
+        end
+      end
+      local hw = trimmed:match('width%s*=%s*"([^"]+)"') or trimmed:match("width%s*=%s*'([^']+)'") or trimmed:match('width%s*=%s*([%d%.%%pPxX]+)')
+      local hh = trimmed:match('height%s*=%s*"([^"]+)"') or trimmed:match("height%s*=%s*'([^']+)'") or trimmed:match('height%s*=%s*([%d%.%%pPxX]+)')
+      local style_attr = trimmed:match('style%s*=%s*"([^"]+)"') or trimmed:match("style%s*=%s*'([^']+)'")
+      if style_attr then
+        hw = hw or style_attr:match('width%s*:%s*([%d%.%%pPxX]+)')
+        hh = hh or style_attr:match('height%s*:%s*([%d%.%%pPxX]+)')
+      end
+      parse_html_dim('width', hw)
+      parse_html_dim('height', hh)
+
+      local has_size = next(size_spec) ~= nil
+      local img_info = img_src and opts.local_image and opts.local_image(img_src, avail_w - 6, has_size and size_spec or nil) or nil
+      if img_info then
+        local blanks = {}
+        for _ = 1, img_info.rows do table.insert(blanks, '') end
+        local caption = vim.trim(alt) ~= '' and vim.trim(alt) or (img_info.name or 'image')
+        emit_framed_block('🖼 ' .. caption, blanks, i, i, nil, nil, {
+          image_src = img_src,
+          size_spec = has_size and size_spec or nil,
+          min_inner_w = img_info.cols + 2,
+        })
+      elseif img_src then
+        emit_inline('', string.format('![%s](%s)', alt, img_src), i)
+      else
+        emit_inline('', line, i)
+      end
+      i = i + 1
     else
       if trimmed == '' then
         add_line('', i)
@@ -723,6 +856,7 @@ function M.render_lines(raw_lines, width, opts)
     headings = headings,
     code_blocks = code_blocks,
     math_blocks = math_blocks,
+    media_blocks = math_blocks,
   }
 end
 

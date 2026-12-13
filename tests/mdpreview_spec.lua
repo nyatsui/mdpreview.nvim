@@ -105,9 +105,10 @@ return {
       local Image = require('mdpreview.image')
       -- Headless UI must never auto-enable terminal image escapes
       t.eq(Image.detect_protocol({}), 'none', 'headless auto-detects none')
-      t.eq(Image.detect_protocol({ math_images = false }), 'none', 'explicit disable returns none')
+      t.eq(Image.detect_protocol({ image_protocol = 'none' }), 'none', 'explicit none returns none')
       t.eq(Image.detect_protocol({ image_protocol = 'iterm2' }), 'iterm2', 'explicit iterm2 override')
       t.eq(Image.detect_protocol({ image_protocol = 'kitty' }), 'kitty', 'explicit kitty override')
+      t.eq(Image.get_or_request('x^2', 40, { image_protocol = 'iterm2', math_images = false }), nil, 'math_images=false disables math png')
 
       local res = mdpreview.render_lines({
         '$$\\sum_{k=1}^n a_k^2$$',
@@ -121,6 +122,90 @@ return {
       t.eq(#res.lines, 5, 'top + 3 placeholder rows + bottom')
       t.ok(res.lines[1]:find('╭─ math', 1, true) and res.lines[1]:find('╮', 1, true), 'top closed')
       t.ok(res.lines[5]:find('╰', 1, true) and res.lines[5]:find('╯', 1, true), 'bottom closed')
+    end,
+  },
+  {
+    name = 'reads local PNG/GIF headers in pure Lua, renders framed image blocks, ignores https, and toggles cleanly',
+    fn = function(t)
+      local Image = require('mdpreview.image')
+      local tmp_dir = vim.fn.tempname()
+      vim.fn.mkdir(tmp_dir, 'p')
+      local png_path = tmp_dir .. '/sample.png'
+      -- Minimal valid PNG header (8-byte sig + IHDR chunk with 420x210 dimensions)
+      local png_bytes = '\137PNG\r\n\26\n'
+        .. '\0\0\0\13IHDR'
+        .. '\0\0\1\164' -- width = 420 (0x01A4)
+        .. '\0\0\0\210' -- height = 210 (0x00D2)
+        .. '\8\6\0\0\0'
+      local f = assert(io.open(png_path, 'wb'))
+      f:write(png_bytes)
+      f:close()
+
+      local w, h, fmt = Image.read_image_size(png_path)
+      t.eq(w, 420, 'png width parsed')
+      t.eq(h, 210, 'png height parsed')
+      t.eq(fmt, 'png', 'png format parsed')
+
+      -- Resolves relative path against base_dir and rejects https://
+      local info = Image.get_local_image('sample.png', tmp_dir, 60, { image_protocol = 'iterm2', images = true })
+      t.ok(info ~= nil, 'relative local PNG resolved')
+      t.eq(info.w, 420, 'info width')
+      t.eq(info.h, 210, 'info height')
+      t.eq(Image.get_local_image('https://example.com/a.png', tmp_dir, 60, { image_protocol = 'iterm2', images = true }), nil, 'https ignored')
+      t.eq(Image.get_local_image('sample.png', tmp_dir, 60, { image_protocol = 'iterm2', images = false }), nil, 'images=false disables local image')
+
+      -- Renders framed placeholder for ![Plot](sample.png), size specs (%, px), and <img ...>
+      local res = mdpreview.render_lines({
+        '![Loss Curve](sample.png)',
+        '![Half|50%](sample.png)',
+        '![Small](sample.png =200x100)',
+        '![Pandoc](sample.png){width=30%}',
+        '<img src="sample.png" alt="HTML Fig" width="40%" />',
+        '![Remote](https://example.com/a.png)',
+      }, 80, {
+        base_dir = tmp_dir,
+        local_image = function(src, max_cols, size_spec)
+          return Image.get_local_image(src, tmp_dir, max_cols, { image_protocol = 'iterm2', images = true }, nil, size_spec)
+        end,
+      })
+      t.eq(#res.media_blocks, 5, '5 local image blocks recorded (remote ignored)')
+      t.eq(res.media_blocks[1].kind, 'file', 'media block kind is file')
+      t.ok(res.media_blocks[2].size_spec and res.media_blocks[2].size_spec.width_pct == 50, 'Obsidian 50% parsed')
+      t.ok(res.media_blocks[3].size_spec and res.media_blocks[3].size_spec.width == 200 and res.media_blocks[3].size_spec.height == 100, 'GFM =200x100 parsed')
+      t.ok(res.media_blocks[4].size_spec and res.media_blocks[4].size_spec.width_pct == 30, 'Pandoc {width=30%} parsed')
+      t.ok(res.media_blocks[5].size_spec and res.media_blocks[5].size_spec.width_pct == 40, 'HTML width=40% parsed')
+      t.ok(res.media_blocks[4].rows < res.media_blocks[2].rows, '30% renders smaller than 50%')
+      -- Re-querying with blk.max_cols during placement must produce identical cols/rows (no double-% shrink)
+      local placed50 = Image.get_local_image(res.media_blocks[2].src, tmp_dir, res.media_blocks[2].max_cols, { image_protocol = 'iterm2', images = true }, nil, res.media_blocks[2].size_spec, res.media_blocks[2].max_rows)
+      t.eq(placed50.rows, res.media_blocks[2].rows, '50% placement rows match reserved rows')
+      -- Window-height auto-fit clamps large images cleanly to win_max_rows
+      local tall_fit = Image.get_local_image('sample.png', tmp_dir, 120, { image_protocol = 'iterm2', images = true }, nil, { width_pct = 100 }, 12)
+      t.ok(tall_fit.rows <= 12, 'clamped to preview window max rows')
+      local taller_fit = Image.get_local_image('sample.png', tmp_dir, 120, { image_protocol = 'iterm2', images = true }, nil, { width_pct = 100 }, 40)
+      t.ok(taller_fit.rows > tall_fit.rows, 'grows smoothly when preview window is taller')
+      -- Partial scroll crop math (16 rows total, top 4 clipped -> 25%..100%; bottom 4 clipped -> 0%..75%)
+      local cy0, cy1 = Image.calc_crop_bounds(400, 16, 4, 0)
+      t.eq(cy0, 100, 'top 4/16 clip starts at 100px')
+      t.eq(cy1, 400, 'top clip ends at full height')
+      local by0, by1 = Image.calc_crop_bounds(400, 16, 0, 4)
+      t.eq(by0, 0, 'bottom clip starts at 0px')
+      t.eq(by1, 300, 'bottom 4/16 clip ends at 300px')
+      t.ok(has_line(res.lines, '╭─ 🖼 Loss Curve'), 'markdown image framed with alt caption')
+      t.ok(has_line(res.lines, '╭─ 🖼 Half'), 'Obsidian pipe size stripped from caption')
+      t.ok(has_line(res.lines, '╭─ 🖼 HTML Fig'), 'html img framed with alt caption')
+      t.ok(has_line(res.lines, '🖼 Remote (https://example.com/a.png)'), 'remote image stays text')
+
+      -- Live toggle_images flips s.opts.images cleanly
+      mdpreview.setup({ debounce_ms = 10, treesitter_code = false, images = true })
+      local src_buf = vim.api.nvim_create_buf(true, false)
+      vim.api.nvim_set_current_buf(src_buf)
+      vim.api.nvim_buf_set_lines(src_buf, 0, -1, false, { '![Plot](sample.png)' })
+      local s = mdpreview.open(src_buf)
+      t.eq(mdpreview.toggle_images(src_buf), false, 'toggle_images switches OFF')
+      t.eq(mdpreview.toggle_images(src_buf), true, 'toggle_images switches ON')
+      mdpreview.close(src_buf)
+
+      vim.fn.delete(tmp_dir, 'rf')
     end,
   },
   {
