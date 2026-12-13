@@ -1,0 +1,623 @@
+--- Pure-Lua terminal Markdown renderer (zero external dependencies).
+--- Features:
+---   - CJK-aware box-drawing GFM tables with alignment & narrow-pane wrapping
+---   - H1-H6 headings with TOC metadata extraction
+---   - Fenced code blocks with language headers, Tree-sitter span metadata, & external renderer hooks
+---   - Inline & display LaTeX math prettification (Unicode fallback or external utftex)
+---   - GitHub Alerts, blockquotes, nested lists, task checkboxes, images, inline formatting
+---   - Configurable page_width with optional centering (inspired by sinelaw/fresh)
+local Math = require('mdpreview.math')
+
+local M = {}
+
+local function dwidth(s)
+  return vim.fn.strdisplaywidth(s or '')
+end
+
+local function utf8_chars(s)
+  local chars = {}
+  local i, len = 1, #s
+  while i <= len do
+    local b = s:byte(i)
+    local step = 1
+    if b >= 0xF0 then
+      step = 4
+    elseif b >= 0xE0 then
+      step = 3
+    elseif b >= 0xC0 then
+      step = 2
+    end
+    table.insert(chars, s:sub(i, math.min(len, i + step - 1)))
+    i = i + step
+  end
+  return chars
+end
+
+local function wrap_text(text, max_w)
+  max_w = math.max(4, tonumber(max_w) or 80)
+  text = tostring(text or '')
+  if text == '' or dwidth(text) <= max_w then
+    return { text }
+  end
+  local out, cur, cur_w = {}, {}, 0
+  for _, ch in ipairs(utf8_chars(text)) do
+    local cw = dwidth(ch)
+    if cur_w + cw > max_w and #cur > 0 then
+      local break_at
+      for k = #cur, math.max(1, #cur - 12), -1 do
+        if cur[k] == ' ' then
+          break_at = k
+          break
+        end
+      end
+      if break_at and break_at > 1 then
+        table.insert(out, table.concat(cur, '', 1, break_at - 1))
+        local rest, rw = {}, 0
+        for k = break_at + 1, #cur do
+          table.insert(rest, cur[k])
+          rw = rw + dwidth(cur[k])
+        end
+        cur, cur_w = rest, rw
+      else
+        table.insert(out, table.concat(cur))
+        cur, cur_w = {}, 0
+      end
+      if ch == ' ' and #cur == 0 then
+        goto continue
+      end
+    end
+    table.insert(cur, ch)
+    cur_w = cur_w + cw
+    ::continue::
+  end
+  if #cur > 0 or #out == 0 then
+    table.insert(out, table.concat(cur))
+  end
+  return out
+end
+
+local function parse_inline(raw, pfx)
+  raw = tostring(raw or '')
+  local out, spans = {}, {}
+  local pos, i, len = 0, 1, #raw
+
+  local function emit(str, hl)
+    if str == '' then
+      return
+    end
+    table.insert(out, str)
+    local s = pos
+    pos = pos + #str
+    if hl then
+      table.insert(spans, { s = s, e = pos, hl = hl })
+    end
+  end
+
+  while i <= len do
+    local c = raw:sub(i, i)
+    if c == '\\' and i < len and raw:sub(i + 1, i + 1):match('[\\`*_{}%[%]%(%)#+%-%.!|~$]') then
+      emit(raw:sub(i + 1, i + 1))
+      i = i + 2
+    elseif c == '`' then
+      local ticks = raw:match('^(`+)', i)
+      local close = raw:find(ticks, i + #ticks, true)
+      if close then
+        emit(raw:sub(i + #ticks, close - 1), pfx .. 'Code')
+        i = close + #ticks
+      else
+        emit(ticks)
+        i = i + #ticks
+      end
+    elseif c == '$' and raw:sub(i + 1, i + 1) ~= '$' and raw:sub(i + 1, i + 1) ~= ' ' then
+      -- Inline LaTeX math: $...$ (avoid matching currency like $100 ... $200 if followed by space before closing $)
+      local close = raw:find('$', i + 1, true)
+      if close and close > i + 1 and raw:sub(close - 1, close - 1) ~= ' ' and raw:sub(close - 1, close - 1) ~= '\\' then
+        local expr = raw:sub(i + 1, close - 1)
+        emit(Math.prettify(expr), pfx .. 'Math')
+        i = close + 1
+      else
+        emit('$')
+        i = i + 1
+      end
+    elseif c == '!' and raw:sub(i + 1, i + 1) == '[' then
+      local close_b = raw:find(']', i + 2, true)
+      if close_b and raw:sub(close_b + 1, close_b + 1) == '(' then
+        local close_p = raw:find(')', close_b + 2, true)
+        if close_p then
+          local alt = raw:sub(i + 2, close_b - 1)
+          local url = vim.trim(raw:sub(close_b + 2, close_p - 1))
+          emit('🖼 ' .. (alt ~= '' and alt or 'image'), pfx .. 'Image')
+          if url ~= '' then
+            emit(' (' .. url .. ')', pfx .. 'LinkUrl')
+          end
+          i = close_p + 1
+          goto next_char
+        end
+      end
+      emit(c)
+      i = i + 1
+    elseif c == '[' then
+      local close_b = raw:find(']', i + 1, true)
+      if close_b and raw:sub(close_b + 1, close_b + 1) == '(' then
+        local close_p = raw:find(')', close_b + 2, true)
+        if close_p then
+          local label = raw:sub(i + 1, close_b - 1)
+          local url = vim.trim(raw:sub(close_b + 2, close_p - 1))
+          local display = label ~= '' and label or url
+          emit(display, pfx .. 'Link')
+          if url ~= '' and url ~= display and not url:match('^file:///') then
+            emit(' (' .. url .. ')', pfx .. 'LinkUrl')
+          end
+          i = close_p + 1
+          goto next_char
+        end
+      end
+      emit(c)
+      i = i + 1
+    elseif raw:sub(i, i + 1) == '**' then
+      local close = raw:find('**', i + 2, true)
+      if close and close > i + 2 then
+        emit(raw:sub(i + 2, close - 1), pfx .. 'Bold')
+        i = close + 2
+      else
+        emit('**')
+        i = i + 2
+      end
+    elseif raw:sub(i, i + 1) == '__' and (i == 1 or not raw:sub(i - 1, i - 1):match('[%w_]')) then
+      local close = raw:find('__', i + 2, true)
+      if close and close > i + 2 and (close + 2 > len or not raw:sub(close + 2, close + 2):match('[%w_]')) then
+        emit(raw:sub(i + 2, close - 1), pfx .. 'Bold')
+        i = close + 2
+      else
+        emit('__')
+        i = i + 2
+      end
+    elseif raw:sub(i, i + 1) == '~~' then
+      local close = raw:find('~~', i + 2, true)
+      if close and close > i + 2 then
+        emit(raw:sub(i + 2, close - 1), pfx .. 'Strike')
+        i = close + 2
+      else
+        emit('~~')
+        i = i + 2
+      end
+    elseif c == '*' and i < len and raw:sub(i + 1, i + 1) ~= ' ' and raw:sub(i + 1, i + 1) ~= '*' then
+      local close = raw:find('*', i + 1, true)
+      if close and close > i + 1 and raw:sub(close - 1, close - 1) ~= ' ' then
+        emit(raw:sub(i + 1, close - 1), pfx .. 'Italic')
+        i = close + 1
+      else
+        emit('*')
+        i = i + 1
+      end
+    else
+      local next_sp = raw:find('[\\`!%[*_~$]', i + 1)
+      if next_sp then
+        emit(raw:sub(i, next_sp - 1))
+        i = next_sp
+      else
+        emit(raw:sub(i))
+        break
+      end
+    end
+    ::next_char::
+  end
+  return table.concat(out), spans
+end
+
+local function split_table_row(line)
+  local s = vim.trim(line or '')
+  if not s:find('|', 1, true) then
+    return nil
+  end
+  if s:sub(1, 1) == '|' then
+    s = s:sub(2)
+  end
+  if s:sub(-1) == '|' and s:sub(-2) ~= '\\|' then
+    s = s:sub(1, -2)
+  end
+  local cells, buf, in_code = {}, {}, false
+  local i, len = 1, #s
+  while i <= len do
+    local ch = s:sub(i, i)
+    if ch == '\\' and i < len and s:sub(i + 1, i + 1) == '|' then
+      table.insert(buf, '|')
+      i = i + 2
+    elseif ch == '`' then
+      in_code = not in_code
+      table.insert(buf, ch)
+      i = i + 1
+    elseif ch == '|' and not in_code then
+      table.insert(cells, vim.trim(table.concat(buf)))
+      buf = {}
+      i = i + 1
+    else
+      table.insert(buf, ch)
+      i = i + 1
+    end
+  end
+  table.insert(cells, vim.trim(table.concat(buf)))
+  return #cells >= 1 and cells or nil
+end
+
+local function parse_table_sep(line)
+  local cells = split_table_row(line)
+  if not cells or #cells == 0 then
+    return nil
+  end
+  local aligns = {}
+  for _, c in ipairs(cells) do
+    local t = vim.trim(c)
+    if not t:match('^:?%-+:?$') then
+      return nil
+    end
+    local l, r = t:sub(1, 1) == ':', t:sub(-1) == ':'
+    table.insert(aligns, (l and r) and 'center' or (r and 'right' or 'left'))
+  end
+  return aligns
+end
+
+local function pad_cell(text, target_w, align)
+  local gap = math.max(0, target_w - dwidth(text))
+  if align == 'right' then
+    return string.rep(' ', gap) .. text, gap
+  elseif align == 'center' then
+    local left = math.floor(gap / 2)
+    return string.rep(' ', left) .. text .. string.rep(' ', gap - left), left
+  end
+  return text .. string.rep(' ', gap), 0
+end
+
+local ALERTS = {
+  NOTE = { label = 'NOTE', icon = 'ℹ ', hl = 'AlertNote' },
+  TIP = { label = 'TIP', icon = '✦ ', hl = 'AlertTip' },
+  IMPORTANT = { label = 'IMPORTANT', icon = '❗', hl = 'AlertImportant' },
+  WARNING = { label = 'WARNING', icon = '⚠ ', hl = 'AlertWarn' },
+  CAUTION = { label = 'CAUTION', icon = '✖ ', hl = 'AlertCaution' },
+}
+
+--- Render raw Markdown lines into preview lines, highlights, source_map, headings, and code_blocks.
+---@param raw_lines string[]
+---@param width integer
+---@param opts? { page_width?: integer|nil, hl_prefix?: string, ext_render?: fun(lang:string, code:string, avail_w:integer):string[]|nil }
+---@return { lines:string[], hls:table[], source_map:integer[], headings:table[], code_blocks:table[] }
+function M.render_lines(raw_lines, width, opts)
+  opts = opts or {}
+  local pfx = opts.hl_prefix or 'MdPreview'
+  local win_w = math.max(24, tonumber(width) or 80)
+  local page_w = opts.page_width and math.max(32, math.min(win_w - 2, opts.page_width)) or (win_w - 2)
+  local left_margin = 1
+  if opts.page_width and win_w - page_w >= 4 then
+    left_margin = math.floor((win_w - page_w) / 2)
+  end
+  local pad = string.rep(' ', left_margin)
+  local avail_w = math.max(24, page_w)
+
+  local lines, hls, source_map = {}, {}, {}
+  local headings, code_blocks = {}, {}
+
+  local function add_line(s, src_lnum, whole_hl)
+    local row = #lines
+    local full = s == '' and '' or (pad .. s)
+    table.insert(lines, full)
+    table.insert(source_map, src_lnum)
+    if whole_hl and #full > 0 then
+      table.insert(hls, { row, #pad, #full, whole_hl })
+    end
+    return row
+  end
+
+  local function add_hl(row, s, e, hl)
+    if hl and e > s then
+      table.insert(hls, { row, s, e, hl })
+    end
+  end
+
+  local function emit_inline(prefix, raw_body, src_lnum, prefix_hl, base_hl)
+    local plain, spans = parse_inline(raw_body, pfx)
+    local row = add_line(prefix .. plain, src_lnum, base_hl)
+    if prefix_hl and #prefix > 0 then
+      add_hl(row, #pad, #pad + #prefix, prefix_hl)
+    end
+    local body_off = #pad + #prefix
+    for _, sp in ipairs(spans) do
+      add_hl(row, body_off + sp.s, body_off + sp.e, sp.hl)
+    end
+    return row
+  end
+
+  local function render_table(header_cells, aligns, body_rows, start_src, end_src)
+    local ncols = math.max(#header_cells, #aligns)
+    for _, r in ipairs(body_rows) do
+      ncols = math.max(ncols, #r)
+    end
+    local function norm_row(cells)
+      local out = {}
+      for c = 1, ncols do
+        local plain, spans = parse_inline(cells[c] or '', pfx)
+        out[c] = { text = plain, spans = spans, w = dwidth(plain) }
+      end
+      return out
+    end
+    local hrow = norm_row(header_cells)
+    local brows = {}
+    for _, r in ipairs(body_rows) do
+      table.insert(brows, norm_row(r))
+    end
+    local col_w = {}
+    for c = 1, ncols do
+      col_w[c] = math.max(3, hrow[c].w)
+    end
+    for _, r in ipairs(brows) do
+      for c = 1, ncols do
+        col_w[c] = math.max(col_w[c], r[c].w)
+      end
+    end
+    local sum_w = 0
+    for c = 1, ncols do
+      sum_w = sum_w + col_w[c]
+    end
+    local budget = math.max(ncols * 4, avail_w - (ncols * 3 + 1))
+    while sum_w > budget do
+      local wc, ww = 1, col_w[1]
+      for c = 2, ncols do
+        if col_w[c] > ww then
+          wc, ww = c, col_w[c]
+        end
+      end
+      if ww <= 4 then
+        break
+      end
+      col_w[wc] = ww - 1
+      sum_w = sum_w - 1
+    end
+    local function border(l, m, r_ch)
+      local segs = {}
+      for c = 1, ncols do
+        table.insert(segs, string.rep('─', col_w[c] + 2))
+      end
+      return l .. table.concat(segs, m) .. r_ch
+    end
+    local function emit_row(cells, src_lnum, is_header)
+      local wrapped, max_h = {}, 1
+      for c = 1, ncols do
+        wrapped[c] = wrap_text(cells[c].text, col_w[c])
+        max_h = math.max(max_h, #wrapped[c])
+      end
+      for sub = 1, max_h do
+        local parts, cspans = { '│' }, {}
+        local cur_byte = #pad + #'│'
+        for c = 1, ncols do
+          local chunk = wrapped[c][sub] or ''
+          local padded, lead = pad_cell(chunk, col_w[c], aligns[c] or 'left')
+          local seg = ' ' .. padded .. ' '
+          table.insert(parts, seg)
+          local ts = cur_byte + 1 + lead
+          if is_header and #chunk > 0 then
+            table.insert(cspans, { s = ts, e = ts + #chunk, hl = pfx .. 'TableHead' })
+          elseif max_h == 1 and #cells[c].spans > 0 then
+            for _, sp in ipairs(cells[c].spans) do
+              table.insert(cspans, { s = ts + sp.s, e = ts + sp.e, hl = sp.hl })
+            end
+          end
+          cur_byte = cur_byte + #seg
+          table.insert(parts, '│')
+          table.insert(cspans, { s = cur_byte, e = cur_byte + #'│', hl = pfx .. 'TableBorder' })
+          cur_byte = cur_byte + #'│'
+        end
+        local row = add_line(table.concat(parts), src_lnum)
+        add_hl(row, #pad, #pad + #'│', pfx .. 'TableBorder')
+        for _, sp in ipairs(cspans) do
+          add_hl(row, sp.s, sp.e, sp.hl)
+        end
+      end
+    end
+    add_line(border('┌', '┬', '┐'), start_src, pfx .. 'TableBorder')
+    emit_row(hrow, start_src, true)
+    add_line(border('├', '┼', '┤'), start_src + 1, pfx .. 'TableBorder')
+    for idx, r in ipairs(brows) do
+      emit_row(r, math.min(end_src, start_src + 1 + idx), false)
+    end
+    add_line(border('└', '┴', '┘'), end_src, pfx .. 'TableBorder')
+  end
+
+  local function emit_framed_block(label_text, body_lines, start_src, end_src, body_hl, lang_for_ts)
+    local bar_w = math.max(12, math.min(avail_w - 2, 76))
+    local label = label_text ~= '' and (' ' .. label_text .. ' ') or ''
+    local tail_len = math.max(4, bar_w - dwidth(label) - 2)
+    local top_row = add_line('╭─' .. label .. string.rep('─', tail_len), start_src, pfx .. 'CodeBorder')
+    if label ~= '' then
+      local ls = #pad + #'╭─'
+      add_hl(top_row, ls, ls + #label, pfx .. 'CodeLang')
+    end
+    local first_body_row = #lines
+    local body_prefix = '│ '
+    for idx, bl in ipairs(body_lines) do
+      local mapped = math.min(end_src, start_src + idx)
+      local crow = add_line(body_prefix .. bl, mapped, body_hl)
+      add_hl(crow, #pad, #pad + #'│', pfx .. 'CodeBorder')
+    end
+    local last_body_row = #lines - 1
+    add_line('╰' .. string.rep('─', bar_w), end_src, pfx .. 'CodeBorder')
+
+    if lang_for_ts and lang_for_ts ~= '' and #body_lines > 0 then
+      table.insert(code_blocks, {
+        lang = lang_for_ts,
+        lines = body_lines,
+        start_row = first_body_row,
+        end_row = last_body_row,
+        col_offset = #pad + #body_prefix,
+      })
+    end
+  end
+
+  local bullets = { '•', '◦', '▪' }
+  local i, n = 1, #raw_lines
+  while i <= n do
+    local line = raw_lines[i]
+    local trimmed = vim.trim(line)
+    local fence_char, fence_rest = line:match('^%s*([`~][`~][`~]+)(.*)$')
+    if fence_char then
+      local start_src = i
+      local lang = vim.trim(fence_rest or ''):match('^([^%s]+)') or ''
+      local raw_code = {}
+      i = i + 1
+      while i <= n do
+        local cl = raw_lines[i]
+        if cl:match('^%s*' .. fence_char:sub(1, 1):rep(3) .. '+%s*$') and #(cl:match('^%s*([`~]+)') or '') >= #fence_char then
+          i = i + 1
+          break
+        end
+        table.insert(raw_code, cl)
+        i = i + 1
+      end
+      local end_src = math.min(n, i - 1)
+      local ext_lines = nil
+      if opts.ext_render and lang ~= '' and #raw_code > 0 then
+        ext_lines = opts.ext_render(lang, table.concat(raw_code, '\n'), avail_w - 4)
+      end
+      if ext_lines then
+        emit_framed_block(lang .. ' (rendered)', ext_lines, start_src, end_src, pfx .. 'CodeBlock', nil)
+      elseif (lang == 'math' or lang == 'latex') and #raw_code > 0 then
+        local pretty = {}
+        for _, ml in ipairs(raw_code) do
+          table.insert(pretty, Math.prettify(ml))
+        end
+        emit_framed_block(lang, pretty, start_src, end_src, pfx .. 'Math', nil)
+      else
+        emit_framed_block(lang, raw_code, start_src, end_src, pfx .. 'CodeBlock', lang)
+      end
+    elseif trimmed:match('^%$%$(.*)%$%$$') and #trimmed > 4 then
+      -- Single-line display math: $$ ... $$
+      local expr = vim.trim(trimmed:match('^%$%$(.*)%$%$$'))
+      local ext_lines = opts.ext_render and opts.ext_render('math', expr, avail_w - 4) or nil
+      if ext_lines then
+        emit_framed_block('math', ext_lines, i, i, pfx .. 'Math', nil)
+      else
+        emit_framed_block('math', { Math.prettify(expr) }, i, i, pfx .. 'Math', nil)
+      end
+      i = i + 1
+    elseif trimmed == '$$' then
+      -- Multi-line display math block
+      local start_src = i
+      local math_lines = {}
+      i = i + 1
+      while i <= n do
+        if vim.trim(raw_lines[i]) == '$$' then
+          i = i + 1
+          break
+        end
+        table.insert(math_lines, raw_lines[i])
+        i = i + 1
+      end
+      local end_src = math.min(n, i - 1)
+      local ext_lines = opts.ext_render and #math_lines > 0 and opts.ext_render('math', table.concat(math_lines, '\n'), avail_w - 4) or nil
+      if ext_lines then
+        emit_framed_block('math', ext_lines, start_src, end_src, pfx .. 'Math', nil)
+      else
+        local pretty = {}
+        for _, ml in ipairs(math_lines) do
+          table.insert(pretty, Math.prettify(ml))
+        end
+        emit_framed_block('math', pretty, start_src, end_src, pfx .. 'Math', nil)
+      end
+    elseif i < n and line:find('|', 1, true) and parse_table_sep(raw_lines[i + 1]) then
+      local hcells = split_table_row(line)
+      local aligns = parse_table_sep(raw_lines[i + 1])
+      if hcells and aligns then
+        local start_src = i
+        i = i + 2
+        local brows = {}
+        while i <= n do
+          local rline = raw_lines[i]
+          if vim.trim(rline) == '' or not rline:find('|', 1, true) then
+            break
+          end
+          local rcells = split_table_row(rline)
+          if not rcells then
+            break
+          end
+          table.insert(brows, rcells)
+          i = i + 1
+        end
+        render_table(hcells, aligns, brows, start_src, i - 1)
+      else
+        emit_inline('', line, i)
+        i = i + 1
+      end
+    elseif line:match('^%s*(#+)%s+(.+)$') then
+      local hashes, title_raw = line:match('^%s*(#+)%s+(.+)$')
+      local level = math.min(6, #hashes)
+      local title = parse_inline(vim.trim((title_raw:gsub('%s+#+%s*$', ''))), pfx)
+      local h_hl = pfx .. 'H' .. math.min(4, level)
+      local prev_lnum = #lines + 1
+      table.insert(headings, {
+        level = level,
+        text = title,
+        src_line = i,
+        prev_line = prev_lnum,
+      })
+      if level == 1 then
+        add_line('▌ ' .. title, i, h_hl)
+        add_line(string.rep('═', math.min(avail_w, math.max(12, dwidth(title) + 2))), i, pfx .. 'Rule')
+      elseif level == 2 then
+        add_line('▎ ' .. title, i, h_hl)
+        add_line(string.rep('─', math.min(avail_w, math.max(10, dwidth(title) + 2))), i, pfx .. 'Rule')
+      elseif level == 3 then
+        add_line('▸ ' .. title, i, h_hl)
+      else
+        add_line(string.rep(' ', math.max(0, level - 4)) .. '• ' .. title, i, h_hl)
+      end
+      i = i + 1
+    elseif trimmed:match('^%-%-%-+$') or trimmed:match('^%*%*%*+$') or trimmed:match('^___+$') then
+      add_line(string.rep('─', math.min(avail_w, 64)), i, pfx .. 'Rule')
+      i = i + 1
+    elseif line:match('^%s*>') then
+      local alert_kind = line:match('^%s*>%s*%[!([A-Z]+)%]%s*$')
+      if alert_kind and ALERTS[alert_kind] then
+        local a = ALERTS[alert_kind]
+        local head_row = add_line('┃ ' .. a.icon .. a.label, i, pfx .. a.hl)
+        add_hl(head_row, #pad, #pad + #'┃', pfx .. a.hl)
+        i = i + 1
+        while i <= n and raw_lines[i]:match('^%s*>') do
+          emit_inline('┃ ', raw_lines[i]:gsub('^%s*>%s?', '', 1), i, pfx .. a.hl)
+          i = i + 1
+        end
+      else
+        emit_inline('┃ ', line:gsub('^%s*>%s?', '', 1), i, pfx .. 'QuoteBar', pfx .. 'Quote')
+        i = i + 1
+      end
+    elseif line:match('^(%s*)[-%*+]%s+%[([ xX])%]%s+(.*)$') then
+      local sp, mark, body = line:match('^(%s*)[-%*+]%s+%[([ xX])%]%s+(.*)$')
+      local done = mark:lower() == 'x'
+      emit_inline(sp .. (done and '☑ ' or '☐ '), body, i, done and (pfx .. 'CheckDone') or (pfx .. 'CheckTodo'), done and (pfx .. 'Strike') or nil)
+      i = i + 1
+    elseif line:match('^(%s*)[-%*+]%s+(.*)$') then
+      local sp, body = line:match('^(%s*)[-%*+]%s+(.*)$')
+      local depth = math.min(#bullets, math.floor(#sp / 2) + 1)
+      emit_inline(sp .. bullets[depth] .. ' ', body, i, pfx .. 'Bullet')
+      i = i + 1
+    elseif line:match('^(%s*)(%d+[%.%)])%s+(.*)$') then
+      local sp, num, body = line:match('^(%s*)(%d+[%.%)])%s+(.*)$')
+      emit_inline(sp .. num .. ' ', body, i, pfx .. 'Bullet')
+      i = i + 1
+    else
+      if trimmed == '' then
+        add_line('', i)
+      else
+        emit_inline('', line, i)
+      end
+      i = i + 1
+    end
+  end
+
+  return {
+    lines = lines,
+    hls = hls,
+    source_map = source_map,
+    headings = headings,
+    code_blocks = code_blocks,
+  }
+end
+
+return M
