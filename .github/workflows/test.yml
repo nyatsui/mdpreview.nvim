@@ -15,17 +15,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Ensure unzip is on PATH (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          if (Test-Path "C:\Program Files\Git\usr\bin\unzip.exe") {
-            "C:\Program Files\Git\usr\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-      - uses: rhysd/action-setup-vim@v1
+      - name: Setup Neovim (Linux / macOS)
+        if: runner.os != 'Windows'
+        uses: rhysd/action-setup-vim@v1
         with:
           neovim: true
           version: ${{ matrix.nvim }}
+      - name: Setup Neovim (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/neovim/neovim/releases/download/${{ matrix.nvim }}/nvim-win64.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\nvim.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\nvim.zip" -DestinationPath "$env:RUNNER_TEMP\nvim" -Force
+          "$env:RUNNER_TEMP\nvim\nvim-win64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Run headless tests
         run: nvim --headless --clean -n -i NONE --cmd "set rtp+=." -l tests/run.lua
 
