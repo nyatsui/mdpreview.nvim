@@ -1,5 +1,7 @@
 # mdpreview.nvim
 
+[![test](https://github.com/nyatsui/mdpreview.nvim/actions/workflows/test.yml/badge.svg)](https://github.com/nyatsui/mdpreview.nvim/actions/workflows/test.yml)
+
 Pure-Lua, zero-dependency **live side-by-side terminal Markdown preview** for Neovim (works over SSH / tmux with no browser required), inspired by [sinelaw/fresh](https://github.com/sinelaw/fresh)'s Markdown preview & compose experience.
 
 ## Features
@@ -83,3 +85,7 @@ Pure-Lua, zero-dependency **live side-by-side terminal Markdown preview** for Ne
 ```bash
 make test
 ```
+
+## License
+
+[MIT](LICENSE)

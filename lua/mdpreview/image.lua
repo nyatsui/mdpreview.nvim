@@ -529,7 +529,7 @@ local function normalize_local_path(raw_url, base_dir)
   end
   if s:sub(1, 1) == '~' then
     s = vim.fn.expand(s)
-  elseif s:sub(1, 1) ~= '/' then
+  elseif s:sub(1, 1) ~= '/' and not s:match('^%a:[/\\]') then
     local root = (base_dir and base_dir ~= '') and base_dir or vim.fn.getcwd()
     s = root .. '/' .. s
   end
