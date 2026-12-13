@@ -50,10 +50,13 @@ function M.detect_protocol(opts)
   if vim.env.KITTY_WINDOW_ID and vim.env.KITTY_WINDOW_ID ~= '' then
     return 'kitty'
   end
-  if term_prog == 'ghostty' or term_prog == 'wezterm' or term:find('kitty', 1, true) then
+  if term_prog == 'ghostty' or term:find('kitty', 1, true) then
     return 'kitty'
   end
-  if term_prog == 'iterm.app' or lc_term == 'iterm2' then
+  -- WezTerm supports OSC 1337 (iTerm2 protocol) natively without Kitty C=1 cursor-desync issues.
+  if term_prog == 'iterm.app' or term_prog == 'wezterm' or lc_term == 'iterm2'
+    or (vim.env.ITERM_SESSION_ID and vim.env.ITERM_SESSION_ID ~= '')
+    or (vim.env.WEZTERM_PANE and vim.env.WEZTERM_PANE ~= '') then
     return 'iterm2'
   end
   return 'none'
@@ -389,11 +392,11 @@ function M.place_all(prev_win, math_blocks, opts, state, force)
           info.rows,
           b64
         )
-        table.insert(seqs, string.format('\0277\027[%d;%dH%s\0278', item.r, item.c, wrap_tmux(osc)))
+        table.insert(seqs, string.format('\027[%d;%dH%s', item.r, item.c, wrap_tmux(osc)))
         state.has_iterm_images = true
       end
     elseif proto == 'kitty' then
-      -- Direct chunked transfer (t=d) works both locally and over SSH (e.g. WezTerm / Ghostty -> Linux SSH)
+      -- Direct chunked transfer (t=d) works both locally and over SSH (e.g. Ghostty / Kitty -> Linux SSH)
       local raw = read_binary(info.path)
       local b64 = raw and encode_base64(raw) or nil
       if b64 then
@@ -424,7 +427,7 @@ function M.place_all(prev_win, math_blocks, opts, state, force)
           end
           table.insert(chunks, wrap_tmux(apc))
         end
-        table.insert(seqs, string.format('\0277\027[%d;%dH%s\0278', item.r, item.c, table.concat(chunks)))
+        table.insert(seqs, string.format('\027[%d;%dH%s', item.r, item.c, table.concat(chunks)))
         table.insert(state.kitty_ids, id)
       end
     end
@@ -433,7 +436,19 @@ function M.place_all(prev_win, math_blocks, opts, state, force)
   if #seqs > 0 then
     state.last_sig = sig
     pcall(vim.cmd, 'redraw')
-    write_tty(table.concat(seqs))
+    -- Explicitly restore Neovim's screen cursor position inside a Synchronized Update frame
+    -- so terminal cursor state never desyncs from Neovim's TUI (fixes WezTerm left-pane tearing).
+    local restore_pos = ''
+    local cur_win = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_is_valid(cur_win) then
+      local cur = vim.api.nvim_win_get_cursor(cur_win)
+      local csp = vim.fn.screenpos(cur_win, cur[1], cur[2] + 1)
+      if csp and csp.row > 0 and csp.col > 0 then
+        restore_pos = string.format('\027[%d;%dH', csp.row, csp.col)
+      end
+    end
+    local payload = '\027[?2026h\0277' .. table.concat(seqs) .. '\0278' .. restore_pos .. '\027[?2026l'
+    write_tty(payload)
   end
 end
 
