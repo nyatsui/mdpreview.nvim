@@ -29,7 +29,20 @@ return {
         t.eq(widths[i], widths[1], 'every table row should share exact display width')
       end
       t.ok(has_line(res.lines, '┌'), 'has top border')
+      t.ok(res.lines[3]:find('┝', 1, true) and res.lines[3]:find('━', 1, true), 'heavy header separator')
       t.ok(has_line(res.lines, '└'), 'has bottom border')
+
+      -- With table_row_separator = true: thin ├─┼─┤ appears between data rows
+      local sep = mdpreview.render_lines({
+        '| 項目 | 値 | 説明 |',
+        '| :--- | ---: | :---: |',
+        '| 精度 | 99.5% | **高精度** |',
+        '| 速度 | `12ms` | 高速 |',
+      }, 80, { table_row_separator = true })
+      t.eq(#sep.lines, 7, 'expected 7 lines with row separator')
+      t.ok(sep.lines[3]:find('┝', 1, true), 'heavy header separator')
+      t.ok(sep.lines[5]:find('├', 1, true) and sep.lines[5]:find('─', 1, true), 'light row separator between data rows')
+      t.eq(vim.fn.strdisplaywidth(sep.lines[5]), vim.fn.strdisplaywidth(sep.lines[1]), 'row separator shares exact width')
     end,
   },
   {
@@ -194,6 +207,14 @@ return {
       end, 10)
       local pl = vim.api.nvim_buf_get_lines(s.prev_buf, 0, -1, false)
       t.ok(has_line(pl, '│ 300 │ 400 │'), 'preview updated live')
+
+      -- Toggle table row borders ON/OFF live
+      t.eq(mdpreview.toggle_table_borders(src_buf), true, 'row borders toggled ON')
+      pl = vim.api.nvim_buf_get_lines(s.prev_buf, 0, -1, false)
+      t.ok(has_line(pl, '├───'), 'thin row separator rendered when ON')
+      t.eq(mdpreview.toggle_table_borders(src_buf), false, 'row borders toggled OFF')
+      pl = vim.api.nvim_buf_get_lines(s.prev_buf, 0, -1, false)
+      t.ok(not has_line(pl, '├───'), 'thin row separator removed when OFF')
 
       -- Jump back to source from preview
       vim.api.nvim_set_current_win(s.prev_win)

@@ -30,3 +30,7 @@ end, { desc = 'Force refresh Markdown preview' })
 vim.api.nvim_create_user_command('MdPreviewMathMode', function()
   require('mdpreview').toggle_math_images()
 end, { desc = 'Toggle graphical LaTeX math images vs 2D Unicode text' })
+
+vim.api.nvim_create_user_command('MdPreviewTableBorders', function()
+  require('mdpreview').toggle_table_borders()
+end, { desc = 'Toggle horizontal border lines between Markdown table rows' })

@@ -22,6 +22,7 @@ local defaults = {
   code_renderers = {},        -- custom lang -> cmd[] (e.g. { mermaid = { 'termaid' }, math = { 'utftex' } })
   math_images = true,         -- render display math as inline terminal images when terminal & matplotlib support it
   math_style = 'compact',     -- text fallback style: 'compact' (1-line ∑ⁿₖ₌₁) | 'stacked' (3-line limits)
+  table_row_separator = false, -- false | true | 'auto' (thin ├─┼─┤ between data rows; header always uses heavy ┝━┿━┥)
   image_protocol = 'auto',    -- 'auto' | 'iterm2' | 'kitty' | 'none'
   math_image_dpi = 200,
   math_image_fontsize = 18,
@@ -33,6 +34,7 @@ local defaults = {
     toc_alt = 'gO',
     refresh = 'r',
     toggle_math_images = 'm',
+    toggle_table_borders = 'b',
     next_heading = ']]',
     prev_heading = '[[',
   },
@@ -247,6 +249,7 @@ local function refresh_session(s)
   local rendered = Render.render_lines(raw, w, {
     page_width = s.opts.page_width,
     math_style = s.opts.math_style,
+    table_row_separator = s.opts.table_row_separator,
     math_image = function(expr, max_cols)
       return Image.get_or_request(expr, max_cols, s.opts, function()
         if sessions[s.src_buf] == s then
@@ -517,7 +520,7 @@ function M.open(src_buf, opts)
   vim.wo[prev_win].list = false
 
   local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(src_buf), ':t')
-  local title = (name ~= '' and name or 'Markdown') .. ' — Preview (live · t toc · <CR> jump · q close)'
+  local title = (name ~= '' and name or 'Markdown') .. ' — Preview (live · t toc · b borders · m math · <CR> jump · q close)'
   vim.wo[prev_win].winbar = '%#MdPreviewBar# ' .. title:gsub('%%', '%%%%') .. ' %#Normal#'
 
   -- Keep focus in the raw Markdown editor
@@ -560,6 +563,9 @@ function M.open(src_buf, opts)
   pmap(km.toggle_math_images, function()
     M.toggle_math_images(src_buf)
   end, 'MdPreview: toggle graphical/text math')
+  pmap(km.toggle_table_borders, function()
+    M.toggle_table_borders(src_buf)
+  end, 'MdPreview: toggle table row borders')
   pmap(km.next_heading, function() move_heading(s, 1) end, 'MdPreview: next heading')
   pmap(km.prev_heading, function() move_heading(s, -1) end, 'MdPreview: previous heading')
 
@@ -678,6 +684,21 @@ function M.toggle_math_images(src_buf)
   refresh_session(s)
   vim.notify('mdpreview: math images ' .. (s.opts.math_images and 'enabled (auto)' or 'disabled (2D text)'), vim.log.levels.INFO)
   return s.opts.math_images
+end
+
+--- Toggle horizontal separator lines between table data rows on the current preview.
+---@param src_buf? integer
+function M.toggle_table_borders(src_buf)
+  local s = find_session(src_buf)
+  if not s then
+    M.config.table_row_separator = not (M.config.table_row_separator == true)
+    vim.notify('mdpreview: table row borders ' .. (M.config.table_row_separator and 'ON' or 'OFF'), vim.log.levels.INFO)
+    return M.config.table_row_separator
+  end
+  s.opts.table_row_separator = not (s.opts.table_row_separator == true)
+  refresh_session(s)
+  vim.notify('mdpreview: table row borders ' .. (s.opts.table_row_separator and 'ON' or 'OFF'), vim.log.levels.INFO)
+  return s.opts.table_row_separator
 end
 
 --- Force refresh the preview (clearing external renderer & image caches).

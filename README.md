@@ -34,10 +34,13 @@ Pure-Lua, zero-dependency **live side-by-side terminal Markdown preview** for Ne
     "MdPreviewClose",
     "MdPreviewToc",
     "MdPreviewRefresh",
+    "MdPreviewMathMode",
+    "MdPreviewTableBorders",
   },
   keys = {
     { "<leader>mp", "<cmd>MdPreview<cr>", desc = "Markdown live preview" },
     { "<leader>mt", "<cmd>MdPreviewToc<cr>", desc = "Markdown TOC" },
+    { "<leader>mb", "<cmd>MdPreviewTableBorders<cr>", desc = "Markdown table row borders" },
   },
   opts = {
     split = "right", -- "right" | "left" | "below"
@@ -48,6 +51,7 @@ Pure-Lua, zero-dependency **live side-by-side terminal Markdown preview** for Ne
     auto_detect_renderers = true,
     math_images = true, -- iTerm2 / Kitty / WezTerm / Ghostty inline PNG when matplotlib is available
     math_style = "compact", -- text fallback: "compact" (1-line ∑ⁿₖ₌₁) | "stacked" (3-line limits)
+    table_row_separator = false, -- false | true | "auto" (thin ├─┼─┤ between rows; header always uses heavy ┝━┿━┥)
     code_renderers = {
       -- mermaid = { "termaid" },
       -- math = { "utftex" },
@@ -64,6 +68,8 @@ Pure-Lua, zero-dependency **live side-by-side terminal Markdown preview** for Ne
 | `<CR>` | Jump to corresponding source line in raw editor |
 | `t` / `gO` | Open Table of Contents picker |
 | `]]` / `[[` | Next / previous heading |
+| `b` | Toggle horizontal borders between table rows |
+| `m` | Toggle graphical LaTeX math images vs 2D text |
 | `r` | Force refresh (clears external renderer cache) |
 
 ## Testing

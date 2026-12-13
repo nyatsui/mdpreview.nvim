@@ -292,8 +292,8 @@ local ALERTS = {
 --- Render raw Markdown lines into preview lines, highlights, source_map, headings, and code_blocks.
 ---@param raw_lines string[]
 ---@param width integer
----@param opts? { page_width?: integer|nil, hl_prefix?: string, ext_render?: fun(lang:string, code:string, avail_w:integer):string[]|nil }
----@return { lines:string[], hls:table[], source_map:integer[], headings:table[], code_blocks:table[] }
+---@param opts? { page_width?: integer|nil, hl_prefix?: string, math_style?: 'compact'|'stacked', table_row_separator?: boolean|'auto', ext_render?: fun(lang:string, code:string, avail_w:integer):string[]|nil, math_image?: fun(expr:string, max_cols:integer):table|nil }
+---@return { lines:string[], hls:table[], source_map:integer[], headings:table[], code_blocks:table[], math_blocks:table[] }
 function M.render_lines(raw_lines, width, opts)
   opts = opts or {}
   local pfx = opts.hl_prefix or 'MdPreview'
@@ -384,17 +384,33 @@ function M.render_lines(raw_lines, width, opts)
       col_w[wc] = ww - 1
       sum_w = sum_w - 1
     end
-    local function border(l, m, r_ch)
+    local function border(l, m, r_ch, h_ch)
+      h_ch = h_ch or '─'
       local segs = {}
       for c = 1, ncols do
-        table.insert(segs, string.rep('─', col_w[c] + 2))
+        table.insert(segs, string.rep(h_ch, col_w[c] + 2))
       end
       return l .. table.concat(segs, m) .. r_ch
     end
-    local function emit_row(cells, src_lnum, is_header)
+    local wrapped_brows = {}
+    local any_wrapped = false
+    for _, r in ipairs(brows) do
+      local wrow = {}
+      for c = 1, ncols do
+        wrow[c] = wrap_text(r[c].text, col_w[c])
+        if #wrow[c] > 1 then
+          any_wrapped = true
+        end
+      end
+      table.insert(wrapped_brows, wrow)
+    end
+    local show_row_sep = opts.table_row_separator == true
+      or (opts.table_row_separator == 'auto' and any_wrapped)
+
+    local function emit_row(cells, src_lnum, is_header, pre_wrapped)
       local wrapped, max_h = {}, 1
       for c = 1, ncols do
-        wrapped[c] = wrap_text(cells[c].text, col_w[c])
+        wrapped[c] = pre_wrapped and pre_wrapped[c] or wrap_text(cells[c].text, col_w[c])
         max_h = math.max(max_h, #wrapped[c])
       end
       for sub = 1, max_h do
@@ -427,9 +443,14 @@ function M.render_lines(raw_lines, width, opts)
     end
     add_line(border('┌', '┬', '┐'), start_src, pfx .. 'TableBorder')
     emit_row(hrow, start_src, true)
-    add_line(border('├', '┼', '┤'), start_src + 1, pfx .. 'TableBorder')
+    -- Heavy horizontal rule directly below header row (┝━┿━┥)
+    add_line(border('┝', '┿', '┥', '━'), start_src + 1, pfx .. 'TableBorder')
     for idx, r in ipairs(brows) do
-      emit_row(r, math.min(end_src, start_src + 1 + idx), false)
+      local rsrc = math.min(end_src, start_src + 1 + idx)
+      emit_row(r, rsrc, false, wrapped_brows[idx])
+      if show_row_sep and idx < #brows then
+        add_line(border('├', '┼', '┤'), rsrc, pfx .. 'TableBorder')
+      end
     end
     add_line(border('└', '┴', '┘'), end_src, pfx .. 'TableBorder')
   end

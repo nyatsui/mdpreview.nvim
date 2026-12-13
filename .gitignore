@@ -3,3 +3,5 @@
 nvim.log
 *.swp
 *.swo
+__pycache__/
+*.pyc
