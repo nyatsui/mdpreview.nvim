@@ -3,6 +3,7 @@
 local Highlight = require('mdpreview.highlight')
 local Render = require('mdpreview.render')
 local Ext = require('mdpreview.ext')
+local Image = require('mdpreview.image')
 
 local M = {}
 
@@ -19,12 +20,19 @@ local defaults = {
   treesitter_code = true,     -- apply Tree-sitter highlights inside fenced code blocks if parser is installed
   auto_detect_renderers = true, -- auto-use optional CLIs (termaid for mermaid, utftex for math/latex) if in PATH
   code_renderers = {},        -- custom lang -> cmd[] (e.g. { mermaid = { 'termaid' }, math = { 'utftex' } })
+  math_images = true,         -- render display math as inline terminal images when terminal & matplotlib support it
+  math_style = 'compact',     -- text fallback style: 'compact' (1-line ∑ⁿₖ₌₁) | 'stacked' (3-line limits)
+  image_protocol = 'auto',    -- 'auto' | 'iterm2' | 'kitty' | 'none'
+  math_image_dpi = 200,
+  math_image_fontsize = 18,
+  math_image_fg = nil,        -- nil = auto match Normal highlight fg
   preview_keymaps = {
     close = 'q',
     jump_source = '<CR>',
     toc = 't',
     toc_alt = 'gO',
     refresh = 'r',
+    toggle_math_images = 'm',
     next_heading = ']]',
     prev_heading = '[[',
   },
@@ -81,13 +89,14 @@ local function apply_treesitter_code(prev_buf, rendered_lines, code_blocks)
             local sr, sc, er, ec = node:range()
             local hl_group = '@' .. cap .. '.' .. ts_lang
             for r = sr, math.min(er, #block.lines - 1) do
-              local out_row = block.start_row + r
-              local out_line = rendered_lines[out_row + 1]
-              if out_line then
+              local mapped = block.row_map and block.row_map[r + 1]
+              if mapped then
+                local out_row = mapped.row
+                local max_col = block.col_offset + mapped.max_bytes
                 local line_start = block.col_offset + (r == sr and sc or 0)
-                local line_end = (r == er) and (block.col_offset + ec) or #out_line
-                line_start = math.max(block.col_offset, math.min(line_start, #out_line))
-                line_end = math.max(line_start, math.min(line_end, #out_line))
+                local line_end = (r == er) and (block.col_offset + ec) or max_col
+                line_start = math.max(block.col_offset, math.min(line_start, max_col))
+                line_end = math.max(line_start, math.min(line_end, max_col))
                 if line_end > line_start then
                   pcall(vim.api.nvim_buf_set_extmark, prev_buf, NS_TS, out_row, line_start, {
                     end_col = line_end,
@@ -131,6 +140,15 @@ local function close_session(src_buf)
       end
     end)
   end
+  if s.img_timer then
+    pcall(function()
+      if not s.img_timer:is_closing() then
+        s.img_timer:stop()
+        s.img_timer:close()
+      end
+    end)
+  end
+  Image.clear(s.img_state)
   if s.augroup then
     pcall(vim.api.nvim_del_augroup_by_id, s.augroup)
   end
@@ -144,11 +162,21 @@ end
 
 local function sync_scroll(s)
   if not M.config.sync_scroll then
-    return
+    return false
   end
   if not (s and vim.api.nvim_win_is_valid(s.src_win) and vim.api.nvim_win_is_valid(s.prev_win) and s.source_map and #s.source_map > 0) then
-    return
+    return false
   end
+  local max_line = vim.api.nvim_buf_line_count(s.prev_buf)
+  local win_h = vim.api.nvim_win_get_height(s.prev_win)
+  local has_winbar = (vim.wo[s.prev_win].winbar or '') ~= ''
+  local eff_h = math.max(1, win_h - (has_winbar and 1 or 0))
+  -- If the entire preview fits inside the window, never scroll/redraw prev_win on left cursor moves
+  -- (keeps iTerm2 inline images rock-solid with zero flicker).
+  if max_line <= eff_h then
+    return false
+  end
+
   local src_line = vim.api.nvim_win_get_cursor(s.src_win)[1]
   local target = 1
   for out_lnum, mapped_src in ipairs(s.source_map) do
@@ -158,15 +186,53 @@ local function sync_scroll(s)
       break
     end
   end
-  local max_line = vim.api.nvim_buf_line_count(s.prev_buf)
   target = math.max(1, math.min(target, max_line))
+
+  local prev_top = vim.api.nvim_win_call(s.prev_win, function()
+    return vim.fn.line('w0')
+  end)
+  local prev_bot = vim.api.nvim_win_call(s.prev_win, function()
+    return vim.fn.line('w$')
+  end)
+  -- Skip redundant zz when target is already comfortably inside the visible viewport
+  local margin = math.min(3, math.floor(eff_h / 4))
+  if target >= prev_top + margin and target <= prev_bot - margin then
+    return false
+  end
+
   pcall(vim.api.nvim_win_set_cursor, s.prev_win, { target, 0 })
   pcall(vim.api.nvim_win_call, s.prev_win, function()
     vim.cmd('normal! zz')
   end)
+  local new_top = vim.api.nvim_win_call(s.prev_win, function()
+    return vim.fn.line('w0')
+  end)
+  return new_top ~= prev_top
 end
 
 local schedule_refresh
+local schedule_place_images
+
+schedule_place_images = function(s, delay_ms, force)
+  if not (s and s.img_timer) then
+    return
+  end
+  if force then
+    s.img_force = true
+  end
+  pcall(function()
+    if not s.img_timer:is_closing() then
+      s.img_timer:stop()
+      s.img_timer:start(delay_ms or 25, 0, vim.schedule_wrap(function()
+        if sessions[s.src_buf] == s and vim.api.nvim_win_is_valid(s.prev_win) then
+          local f = s.img_force == true
+          s.img_force = false
+          Image.place_all(s.prev_win, s.math_blocks, s.opts, s.img_state, f)
+        end
+      end))
+    end
+  end)
+end
 
 local function refresh_session(s)
   if not (s and vim.api.nvim_buf_is_valid(s.src_buf) and vim.api.nvim_buf_is_valid(s.prev_buf) and vim.api.nvim_win_is_valid(s.prev_win)) then
@@ -175,12 +241,21 @@ local function refresh_session(s)
     end
     return
   end
+  Image.clear(s.img_state, true)
   local w = math.max(32, vim.api.nvim_win_get_width(s.prev_win))
   local raw = vim.api.nvim_buf_get_lines(s.src_buf, 0, -1, false)
   local rendered = Render.render_lines(raw, w, {
     page_width = s.opts.page_width,
+    math_style = s.opts.math_style,
+    math_image = function(expr, max_cols)
+      return Image.get_or_request(expr, max_cols, s.opts, function()
+        if sessions[s.src_buf] == s then
+          schedule_refresh(s, 15)
+        end
+      end)
+    end,
     ext_render = function(lang, code, avail_w)
-      return Ext.get_or_request(lang, code, avail_w, M.config, function()
+      return Ext.get_or_request(lang, code, avail_w, s.opts, function()
         if sessions[s.src_buf] == s then
           schedule_refresh(s, 10)
         end
@@ -189,6 +264,7 @@ local function refresh_session(s)
   })
   s.source_map = rendered.source_map
   s.headings = rendered.headings
+  s.math_blocks = rendered.math_blocks
   s.width = w
 
   vim.bo[s.prev_buf].modifiable = true
@@ -212,6 +288,9 @@ local function refresh_session(s)
   apply_treesitter_code(s.prev_buf, rendered.lines, rendered.code_blocks)
   if vim.api.nvim_get_current_win() == s.src_win then
     sync_scroll(s)
+  end
+  if s.math_blocks and #s.math_blocks > 0 and Image.is_active(s.opts) then
+    schedule_place_images(s, 25)
   end
 end
 
@@ -433,6 +512,9 @@ function M.open(src_buf, opts)
   vim.wo[prev_win].linebreak = true
   vim.wo[prev_win].breakindent = true
   vim.wo[prev_win].cursorline = false
+  vim.wo[prev_win].cursorcolumn = false
+  vim.wo[prev_win].colorcolumn = ''
+  vim.wo[prev_win].list = false
 
   local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(src_buf), ':t')
   local title = (name ~= '' and name or 'Markdown') .. ' — Preview (live · t toc · <CR> jump · q close)'
@@ -450,9 +532,12 @@ function M.open(src_buf, opts)
     prev_buf = prev_buf,
     prev_win = prev_win,
     timer = vim.uv.new_timer(),
+    img_timer = vim.uv.new_timer(),
+    img_state = { kitty_ids = {}, has_iterm_images = false },
     augroup = aug,
     source_map = {},
     headings = {},
+    math_blocks = {},
     opts = eff,
   }
   sessions[src_buf] = s
@@ -469,8 +554,12 @@ function M.open(src_buf, opts)
   pmap(km.toc_alt, function() M.toc(src_buf) end, 'MdPreview: Table of Contents')
   pmap(km.refresh, function()
     Ext.clear_cache()
+    Image.clear_cache()
     refresh_session(s)
   end, 'MdPreview: force refresh')
+  pmap(km.toggle_math_images, function()
+    M.toggle_math_images(src_buf)
+  end, 'MdPreview: toggle graphical/text math')
   pmap(km.next_heading, function() move_heading(s, 1) end, 'MdPreview: next heading')
   pmap(km.prev_heading, function() move_heading(s, -1) end, 'MdPreview: previous heading')
 
@@ -486,7 +575,35 @@ function M.open(src_buf, opts)
     buffer = src_buf,
     callback = function()
       if vim.api.nvim_get_current_win() == s.src_win then
-        sync_scroll(s)
+        local scrolled = sync_scroll(s)
+        if scrolled and s.math_blocks and #s.math_blocks > 0 and Image.is_active(s.opts) then
+          schedule_place_images(s, 30, true)
+        end
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ 'CursorMoved', 'WinEnter', 'WinLeave' }, {
+    group = aug,
+    buffer = prev_buf,
+    callback = function()
+      if s.math_blocks and #s.math_blocks > 0 and Image.is_active(s.opts) then
+        schedule_place_images(s, 20, true)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd('WinScrolled', {
+    group = aug,
+    callback = function(ev)
+      if tonumber(ev.match) == s.prev_win and s.math_blocks and #s.math_blocks > 0 and Image.is_active(s.opts) then
+        schedule_place_images(s, 30, true)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ 'VimResized', 'FocusGained' }, {
+    group = aug,
+    callback = function()
+      if s.math_blocks and #s.math_blocks > 0 and Image.is_active(s.opts) then
+        schedule_place_images(s, 40, true)
       end
     end,
   })
@@ -548,7 +665,22 @@ function M.toggle(src_buf, opts)
   return true
 end
 
---- Force refresh the preview (clearing external renderer cache).
+--- Toggle graphical math images vs pure-text 2D Unicode math on the current preview.
+---@param src_buf? integer
+function M.toggle_math_images(src_buf)
+  local s = find_session(src_buf)
+  if not s then
+    M.config.math_images = not M.config.math_images
+    vim.notify('mdpreview: math_images = ' .. tostring(M.config.math_images), vim.log.levels.INFO)
+    return M.config.math_images
+  end
+  s.opts.math_images = not s.opts.math_images
+  refresh_session(s)
+  vim.notify('mdpreview: math images ' .. (s.opts.math_images and 'enabled (auto)' or 'disabled (2D text)'), vim.log.levels.INFO)
+  return s.opts.math_images
+end
+
+--- Force refresh the preview (clearing external renderer & image caches).
 ---@param src_buf? integer
 function M.refresh(src_buf)
   local s = find_session(src_buf)
@@ -556,6 +688,7 @@ function M.refresh(src_buf)
     return false
   end
   Ext.clear_cache()
+  Image.clear_cache()
   refresh_session(s)
   return true
 end

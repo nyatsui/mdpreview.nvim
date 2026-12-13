@@ -33,19 +33,98 @@ return {
     end,
   },
   {
-    name = 'prettifies inline and display LaTeX math into Unicode',
+    name = 'renders compact 1-line math fallback by default, stacked when configured, and spaced inline math',
     fn = function(t)
       t.eq(Math.prettify('\\alpha + \\beta \\le \\infty'), 'α + β ≤ ∞')
       t.eq(Math.prettify('x^2 + y_i = \\frac{a}{b}'), 'x² + yᵢ = a/b')
+      t.eq(Math.prettify('\\sum_{k=1}^n a_k b_k'), '∑ⁿₖ₌₁ aₖ bₖ')
+      t.eq(Math.prettify('x \\in \\mathbb{R}'), 'x ∈ ℝ')
+
+      -- Default math_style = 'compact': Cauchy-Schwarz renders on 1 crisp line with ∑ⁿₖ₌₁
       local res = mdpreview.render_lines({
-        'Energy $E = m c^2$ and $\\sum_{i=1}^{n} x_i$.',
+        '## $ \\varepsilon - \\delta $ 論法',
+        '任意の $ \\varepsilon > 0 $ と $ x \\in \\mathbb{R} $、価格は $100 and $200。',
+        '**The Cauchy-Schwarz Inequality**\\',
+        '$$\\left( \\sum_{k=1}^n a_k b_k \\right)^2 \\leq \\left( \\sum_{k=1}^n a_k^2 \\right) \\left( \\sum_{k=1}^n b_k^2 \\right)$$',
         '',
         '$$',
         '\\nabla \\cdot E = \\frac{\\rho}{\\epsilon_0}',
         '$$',
       }, 80)
-      t.ok(has_line(res.lines, 'E = m c²'), 'inline math rendered')
-      t.ok(has_line(res.lines, '∇ · E = ρ/ε₀'), 'display math rendered')
+      t.ok(res.lines[1]:find('ε - δ 論法', 1, true), 'spaced inline math in heading')
+      t.ok(res.lines[3]:find('ε > 0', 1, true) and res.lines[3]:find('x ∈ ℝ', 1, true), 'spaced inline math & blackboard R')
+      t.ok(res.lines[3]:find('$100 and $200', 1, true), 'currency prose preserved')
+      t.eq(res.lines[4], ' The Cauchy-Schwarz Inequality', 'trailing backslash stripped')
+      -- Compact Cauchy-Schwarz fits in 3 total box lines (top, 1 body line, bottom)
+      t.ok(res.lines[5]:find('╭─ math', 1, true) and res.lines[5]:find('╮', 1, true), 'top border closed')
+      t.ok(res.lines[6]:find('∑ⁿₖ₌₁ aₖ bₖ', 1, true) and res.lines[6]:find('∑ⁿₖ₌₁ aₖ²', 1, true), '1-line compact sum')
+      t.ok(res.lines[7]:find('╰', 1, true) and res.lines[7]:find('╯', 1, true), 'bottom border closed')
+      local box_w = vim.fn.strdisplaywidth(res.lines[5])
+      for row = 5, 7 do
+        t.eq(vim.fn.strdisplaywidth(res.lines[row]), box_w, 'all compact box rows share exact display width')
+      end
+      -- Semantic math highlights present (italic vars, ops, delims, nums)
+      local seen_hl = {}
+      for _, h in ipairs(res.hls) do
+        seen_hl[h[4]] = true
+      end
+      t.ok(seen_hl.MdPreviewMathVar, 'italic variable highlight applied')
+      t.ok(seen_hl.MdPreviewMathOp, 'operator highlight applied')
+      t.ok(seen_hl.MdPreviewMathDelim, 'delimiter highlight applied')
+      t.ok(seen_hl.MdPreviewMathNum, 'number/script highlight applied')
+      -- 2D fraction
+      t.ok(has_line(res.lines, '∇ · E = ──'), '2D fraction bar on baseline')
+      t.ok(has_line(res.lines, 'ρ'), 'fraction numerator')
+      t.ok(has_line(res.lines, 'ε₀'), 'fraction denominator')
+
+      -- Explicit math_style = 'stacked': 3-line limits
+      local stacked = mdpreview.render_lines({
+        '$$\\left( \\sum_{k=1}^n a_k b_k \\right)^2 \\leq \\left( \\sum_{k=1}^n a_k^2 \\right)$$',
+      }, 80, { math_style = 'stacked' })
+      t.ok(stacked.lines[2]:find('⎛', 1, true) and stacked.lines[2]:find('n', 1, true) and stacked.lines[2]:find('⎞²', 1, true), 'stacked upper limits')
+      t.ok(stacked.lines[3]:find('∑', 1, true) and stacked.lines[3]:find('aₖ²', 1, true), 'stacked baseline')
+      t.ok(stacked.lines[4]:find('k=1', 1, true) and stacked.lines[4]:find('⎠', 1, true), 'stacked lower limits')
+    end,
+  },
+  {
+    name = 'reserves image placeholder rows when hybrid math image backend returns geometry',
+    fn = function(t)
+      local Image = require('mdpreview.image')
+      -- Headless UI must never auto-enable terminal image escapes
+      t.eq(Image.detect_protocol({}), 'none', 'headless auto-detects none')
+      t.eq(Image.detect_protocol({ math_images = false }), 'none', 'explicit disable returns none')
+      t.eq(Image.detect_protocol({ image_protocol = 'iterm2' }), 'iterm2', 'explicit iterm2 override')
+      t.eq(Image.detect_protocol({ image_protocol = 'kitty' }), 'kitty', 'explicit kitty override')
+
+      local res = mdpreview.render_lines({
+        '$$\\sum_{k=1}^n a_k^2$$',
+      }, 80, {
+        math_image = function()
+          return { path = '/tmp/fake.png', w = 400, h = 84, cols = 30, rows = 3 }
+        end,
+      })
+      t.eq(#res.math_blocks, 1, 'math block recorded')
+      t.eq(res.math_blocks[1].rows, 3, 'reserved 3 placeholder rows')
+      t.eq(#res.lines, 5, 'top + 3 placeholder rows + bottom')
+      t.ok(res.lines[1]:find('╭─ math', 1, true) and res.lines[1]:find('╮', 1, true), 'top closed')
+      t.ok(res.lines[5]:find('╰', 1, true) and res.lines[5]:find('╯', 1, true), 'bottom closed')
+    end,
+  },
+  {
+    name = 'closes right borders on code blocks and aligns wrapped lines',
+    fn = function(t)
+      local res = mdpreview.render_lines({
+        '```lua',
+        'local short = 1',
+        'local very_long_line = "1234567890 1234567890 1234567890 1234567890"',
+        '```',
+      }, 48)
+      local w0 = vim.fn.strdisplaywidth(res.lines[1])
+      t.ok(res.lines[1]:find('╭─ lua', 1, true) and res.lines[1]:find('╮', 1, true), 'code top closed')
+      t.ok(res.lines[#res.lines]:find('╰', 1, true) and res.lines[#res.lines]:find('╯', 1, true), 'code bottom closed')
+      for i = 2, #res.lines do
+        t.eq(vim.fn.strdisplaywidth(res.lines[i]), w0, 'code box width consistent across wrapped rows')
+      end
     end,
   },
   {

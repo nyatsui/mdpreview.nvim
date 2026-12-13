@@ -78,6 +78,10 @@ end
 
 local function parse_inline(raw, pfx)
   raw = tostring(raw or '')
+  -- CommonMark hard line break: trailing single unescaped backslash at EOL
+  if raw:sub(-1) == '\\' and raw:sub(-2) ~= '\\\\' then
+    raw = raw:sub(1, -2)
+  end
   local out, spans = {}, {}
   local pos, i, len = 0, 1, #raw
 
@@ -108,13 +112,22 @@ local function parse_inline(raw, pfx)
         emit(ticks)
         i = i + #ticks
       end
-    elseif c == '$' and raw:sub(i + 1, i + 1) ~= '$' and raw:sub(i + 1, i + 1) ~= ' ' then
-      -- Inline LaTeX math: $...$ (avoid matching currency like $100 ... $200 if followed by space before closing $)
+    elseif c == '$' and raw:sub(i + 1, i + 1) ~= '$' then
+      -- Inline LaTeX math: $...$ (also allows inner spaces like `$ \varepsilon > 0 $`,
+      -- while avoiding prose currency like `$100 and $200`).
       local close = raw:find('$', i + 1, true)
-      if close and close > i + 1 and raw:sub(close - 1, close - 1) ~= ' ' and raw:sub(close - 1, close - 1) ~= '\\' then
-        local expr = raw:sub(i + 1, close - 1)
-        emit(Math.prettify(expr), pfx .. 'Math')
-        i = close + 1
+      if close and close > i + 1 and raw:sub(close - 1, close - 1) ~= '\\' then
+        local inner = raw:sub(i + 1, close - 1)
+        local trimmed_inner = vim.trim(inner)
+        local looks_currency = trimmed_inner:match('^%d[%d,%.]*%s+[A-Za-z]')
+          or trimmed_inner:match('^%d[%d,%.]*%s+[^%+%-%*%/%=<>\\^_|]')
+        if trimmed_inner ~= '' and not looks_currency then
+          emit(Math.prettify(trimmed_inner), pfx .. 'Math')
+          i = close + 1
+        else
+          emit('$')
+          i = i + 1
+        end
       else
         emit('$')
         i = i + 1
@@ -294,7 +307,7 @@ function M.render_lines(raw_lines, width, opts)
   local avail_w = math.max(24, page_w)
 
   local lines, hls, source_map = {}, {}, {}
-  local headings, code_blocks = {}, {}
+  local headings, code_blocks, math_blocks = {}, {}, {}
 
   local function add_line(s, src_lnum, whole_hl)
     local row = #lines
@@ -421,31 +434,76 @@ function M.render_lines(raw_lines, width, opts)
     add_line(border('└', '┴', '┘'), end_src, pfx .. 'TableBorder')
   end
 
-  local function emit_framed_block(label_text, body_lines, start_src, end_src, body_hl, lang_for_ts)
-    local bar_w = math.max(12, math.min(avail_w - 2, 76))
+  local function emit_framed_block(label_text, body_lines, start_src, end_src, body_hl, lang_for_ts, block_opts)
+    block_opts = block_opts or {}
+    local is_math = block_opts.is_math == true
+    local hpad = is_math and ' ' or ''
     local label = label_text ~= '' and (' ' .. label_text .. ' ') or ''
-    local tail_len = math.max(4, bar_w - dwidth(label) - 2)
-    local top_row = add_line('╭─' .. label .. string.rep('─', tail_len), start_src, pfx .. 'CodeBorder')
+    local label_w = dwidth(label)
+    local max_inner = math.max(16, avail_w - 4)
+    local max_body_w = 0
+    for _, bl in ipairs(body_lines) do
+      max_body_w = math.max(max_body_w, dwidth(bl) + #hpad * 2)
+    end
+    local inner_w = math.min(max_inner, math.max(24, label_w + 2, max_body_w))
+    if block_opts.min_inner_w then
+      inner_w = math.min(max_inner, math.max(inner_w, block_opts.min_inner_w))
+    end
+    local tail_len = math.max(1, inner_w + 1 - label_w)
+    local top_row = add_line('╭─' .. label .. string.rep('─', tail_len) .. '╮', start_src, pfx .. 'CodeBorder')
     if label ~= '' then
       local ls = #pad + #'╭─'
       add_hl(top_row, ls, ls + #label, pfx .. 'CodeLang')
     end
-    local first_body_row = #lines
     local body_prefix = '│ '
+    local body_suffix = ' │'
+    local first_body_row = #lines
+    local row_map = {} -- 1-based source line index -> { row = out_row, max_bytes = #chunk } (only when unwrapped)
     for idx, bl in ipairs(body_lines) do
       local mapped = math.min(end_src, start_src + idx)
-      local crow = add_line(body_prefix .. bl, mapped, body_hl)
-      add_hl(crow, #pad, #pad + #'│', pfx .. 'CodeBorder')
+      local eff_bl = is_math and bl ~= '' and (hpad .. bl .. hpad) or bl
+      local chunks = dwidth(eff_bl) > inner_w and wrap_text(eff_bl, inner_w) or { eff_bl }
+      for cidx, chunk in ipairs(chunks) do
+        local gap = math.max(0, inner_w - dwidth(chunk))
+        local padded = chunk .. string.rep(' ', gap)
+        local crow = add_line(body_prefix .. padded .. body_suffix, mapped)
+        local left_end = #pad + #'│'
+        local content_start = #pad + #body_prefix
+        local content_end = content_start + #chunk
+        local right_start = #pad + #body_prefix + #padded + 1
+        add_hl(crow, #pad, left_end, pfx .. 'CodeBorder')
+        if is_math and #chunk > 0 then
+          for _, sp in ipairs(Math.highlight_line(chunk, content_start, pfx)) do
+            add_hl(crow, sp.s, sp.e, sp.hl)
+          end
+        elseif body_hl and #chunk > 0 then
+          add_hl(crow, content_start, content_end, body_hl)
+        end
+        add_hl(crow, right_start, right_start + #'│', pfx .. 'CodeBorder')
+        if #chunks == 1 and cidx == 1 then
+          row_map[idx] = { row = crow, max_bytes = #chunk }
+        end
+      end
     end
     local last_body_row = #lines - 1
-    add_line('╰' .. string.rep('─', bar_w), end_src, pfx .. 'CodeBorder')
+    add_line('╰' .. string.rep('─', inner_w + 2) .. '╯', end_src, pfx .. 'CodeBorder')
+
+    if block_opts.raw_math and block_opts.raw_math ~= '' then
+      table.insert(math_blocks, {
+        expr = block_opts.raw_math,
+        start_row = first_body_row, -- 0-based buffer row
+        end_row = last_body_row,
+        col_byte = #pad + #body_prefix + 2, -- 1-based byte offset inside `│  ` for screenpos()
+        max_cols = math.max(12, inner_w - 2),
+        rows = math.max(1, last_body_row - first_body_row + 1),
+      })
+    end
 
     if lang_for_ts and lang_for_ts ~= '' and #body_lines > 0 then
       table.insert(code_blocks, {
         lang = lang_for_ts,
         lines = body_lines,
-        start_row = first_body_row,
-        end_row = last_body_row,
+        row_map = row_map,
         col_offset = #pad + #body_prefix,
       })
     end
@@ -479,22 +537,42 @@ function M.render_lines(raw_lines, width, opts)
       if ext_lines then
         emit_framed_block(lang .. ' (rendered)', ext_lines, start_src, end_src, pfx .. 'CodeBlock', nil)
       elseif (lang == 'math' or lang == 'latex') and #raw_code > 0 then
-        local pretty = {}
-        for _, ml in ipairs(raw_code) do
-          table.insert(pretty, Math.prettify(ml))
+        local raw_math = table.concat(raw_code, '\n')
+        local img_info = opts.math_image and opts.math_image(raw_math, avail_w - 6) or nil
+        if img_info then
+          local blanks = {}
+          for _ = 1, img_info.rows do table.insert(blanks, '') end
+          emit_framed_block(lang, blanks, start_src, end_src, nil, nil, {
+            is_math = true,
+            raw_math = raw_math,
+            min_inner_w = img_info.cols + 2,
+          })
+        else
+          emit_framed_block(lang, Math.render_block(raw_math, { style = opts.math_style }), start_src, end_src, pfx .. 'Math', nil, {
+            is_math = true,
+            raw_math = raw_math,
+          })
         end
-        emit_framed_block(lang, pretty, start_src, end_src, pfx .. 'Math', nil)
       else
         emit_framed_block(lang, raw_code, start_src, end_src, pfx .. 'CodeBlock', lang)
       end
     elseif trimmed:match('^%$%$(.*)%$%$$') and #trimmed > 4 then
       -- Single-line display math: $$ ... $$
       local expr = vim.trim(trimmed:match('^%$%$(.*)%$%$$'))
-      local ext_lines = opts.ext_render and opts.ext_render('math', expr, avail_w - 4) or nil
-      if ext_lines then
-        emit_framed_block('math', ext_lines, i, i, pfx .. 'Math', nil)
+      local img_info = opts.math_image and opts.math_image(expr, avail_w - 6) or nil
+      local ext_lines = (not img_info) and opts.ext_render and opts.ext_render('math', expr, avail_w - 4) or nil
+      if img_info then
+        local blanks = {}
+        for _ = 1, img_info.rows do table.insert(blanks, '') end
+        emit_framed_block('math', blanks, i, i, nil, nil, {
+          is_math = true,
+          raw_math = expr,
+          min_inner_w = img_info.cols + 2,
+        })
+      elseif ext_lines then
+        emit_framed_block('math', ext_lines, i, i, pfx .. 'Math', nil, { is_math = true, raw_math = expr })
       else
-        emit_framed_block('math', { Math.prettify(expr) }, i, i, pfx .. 'Math', nil)
+        emit_framed_block('math', Math.render_block(expr, { style = opts.math_style }), i, i, pfx .. 'Math', nil, { is_math = true, raw_math = expr })
       end
       i = i + 1
     elseif trimmed == '$$' then
@@ -511,15 +589,21 @@ function M.render_lines(raw_lines, width, opts)
         i = i + 1
       end
       local end_src = math.min(n, i - 1)
-      local ext_lines = opts.ext_render and #math_lines > 0 and opts.ext_render('math', table.concat(math_lines, '\n'), avail_w - 4) or nil
-      if ext_lines then
-        emit_framed_block('math', ext_lines, start_src, end_src, pfx .. 'Math', nil)
+      local raw_math = table.concat(math_lines, '\n')
+      local img_info = opts.math_image and #math_lines > 0 and opts.math_image(raw_math, avail_w - 6) or nil
+      local ext_lines = (not img_info) and opts.ext_render and #math_lines > 0 and opts.ext_render('math', raw_math, avail_w - 4) or nil
+      if img_info then
+        local blanks = {}
+        for _ = 1, img_info.rows do table.insert(blanks, '') end
+        emit_framed_block('math', blanks, start_src, end_src, nil, nil, {
+          is_math = true,
+          raw_math = raw_math,
+          min_inner_w = img_info.cols + 2,
+        })
+      elseif ext_lines then
+        emit_framed_block('math', ext_lines, start_src, end_src, pfx .. 'Math', nil, { is_math = true, raw_math = raw_math })
       else
-        local pretty = {}
-        for _, ml in ipairs(math_lines) do
-          table.insert(pretty, Math.prettify(ml))
-        end
-        emit_framed_block('math', pretty, start_src, end_src, pfx .. 'Math', nil)
+        emit_framed_block('math', Math.render_block(raw_math, { style = opts.math_style }), start_src, end_src, pfx .. 'Math', nil, { is_math = true, raw_math = raw_math })
       end
     elseif i < n and line:find('|', 1, true) and parse_table_sep(raw_lines[i + 1]) then
       local hcells = split_table_row(line)
@@ -617,6 +701,7 @@ function M.render_lines(raw_lines, width, opts)
     source_map = source_map,
     headings = headings,
     code_blocks = code_blocks,
+    math_blocks = math_blocks,
   }
 end
 
